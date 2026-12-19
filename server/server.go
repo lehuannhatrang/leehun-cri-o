@@ -423,6 +423,8 @@ func New(
 		return nil, err
 	}
 
+	containerServer.SetMountSourceRemapper(remapMissingNVIDIAMountSource)
+
 	if strings.ToLower(strings.TrimSpace(config.IrqBalanceConfigRestoreFile)) != irqBalanceConfigRestoreDisable {
 		log.Infof(ctx, "Attempting to restore irqbalance config from %s", config.IrqBalanceConfigRestoreFile)
 

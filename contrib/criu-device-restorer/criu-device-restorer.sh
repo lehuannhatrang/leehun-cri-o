@@ -19,6 +19,10 @@
 #   major          - Device major number
 #   minor          - Device minor number
 #
+# device-removal.json, also written by CRI-O, is a JSON list of device node
+# paths inside the container that belonged to GPUs the restored container is no
+# longer given. They are removed; a failure to remove one is only logged.
+#
 # Installation: /usr/libexec/crio/criu-device-restorer.sh (must be executable)
 
 set -euo pipefail
@@ -43,10 +47,11 @@ if [[ "${CRTOOLS_SCRIPT_ACTION:-}" != "post-restore" ]]; then
 fi
 
 MAPPING_FILE="${CRTOOLS_IMAGE_DIR}/device-mapping.json"
+REMOVAL_FILE="${CRTOOLS_IMAGE_DIR}/device-removal.json"
 
-# If no device mapping file exists, there is nothing to do.
-if [[ ! -f "${MAPPING_FILE}" ]]; then
-    log_info "No device-mapping.json found in ${CRTOOLS_IMAGE_DIR}, skipping"
+# If neither file exists, there is nothing to do.
+if [[ ! -f "${MAPPING_FILE}" && ! -f "${REMOVAL_FILE}" ]]; then
+    log_info "No device-mapping.json or device-removal.json found in ${CRTOOLS_IMAGE_DIR}, skipping"
     exit 0
 fi
 
@@ -64,20 +69,57 @@ fi
 
 log_info "Post-restore device node restore: image_dir=${CRTOOLS_IMAGE_DIR} init_pid=${INIT_PID}"
 
-# Parse the JSON device mapping. We use jq if available, otherwise fall back
-# to a simple Python one-liner (python3 is typically available on RHEL/Fedora nodes).
+# Parse the JSON files. We use jq if available, otherwise fall back to a
+# simple Python one-liner (python3 is typically available on RHEL/Fedora nodes).
+ENTRIES=""
+REMOVALS=""
 if command -v jq &>/dev/null; then
-    ENTRIES=$(jq -r '.[] | "\(.host_path) \(.container_path) \(.type) \(.major) \(.minor)"' "${MAPPING_FILE}")
+    if [[ -f "${MAPPING_FILE}" ]]; then
+        ENTRIES=$(jq -r '.[] | "\(.host_path) \(.container_path) \(.type) \(.major) \(.minor)"' "${MAPPING_FILE}")
+    fi
+    if [[ -f "${REMOVAL_FILE}" ]]; then
+        REMOVALS=$(jq -r '.[]' "${REMOVAL_FILE}")
+    fi
 elif command -v python3 &>/dev/null; then
-    ENTRIES=$(python3 -c "
+    if [[ -f "${MAPPING_FILE}" ]]; then
+        ENTRIES=$(python3 -c "
 import json, sys
 for d in json.load(open(sys.argv[1])):
     print(d['host_path'], d['container_path'], d['type'], d['major'], d['minor'])
 " "${MAPPING_FILE}")
+    fi
+    if [[ -f "${REMOVAL_FILE}" ]]; then
+        REMOVALS=$(python3 -c "
+import json, sys
+for p in json.load(open(sys.argv[1])):
+    print(p)
+" "${REMOVAL_FILE}")
+    fi
 else
-    log_error "Neither jq nor python3 found, cannot parse device-mapping.json"
+    log_error "Neither jq nor python3 found, cannot parse the device restore files"
     exit 1
 fi
+
+# Remove the nodes of GPUs the container no longer holds. The device cgroup
+# denies them anyway; removing them keeps the container from looking as if it
+# still had those GPUs. Only paths below /dev are touched.
+while IFS= read -r container_path; do
+    [[ -z "${container_path}" ]] && continue
+
+    case "${container_path}" in
+        /dev/*) ;;
+        *)
+            log_warn "Not removing ${container_path}: not below /dev"
+            continue
+            ;;
+    esac
+
+    log_info "Removing stale device node ${container_path}"
+
+    if ! nsenter -t "${INIT_PID}" -m -- rm -f "${container_path}"; then
+        log_warn "Failed to remove stale device node ${container_path} in pid ${INIT_PID}"
+    fi
+done <<< "${REMOVALS}"
 
 FAIL_COUNT=0
 

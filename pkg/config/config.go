@@ -195,6 +195,21 @@ var DefaultHAMiVGPUMountPrefixes = []string{
 	"/usr/local/vgpu/containers/",
 }
 
+// DefaultRestoreGPUCDIKinds is the built-in list of CDI device kinds
+// ("<vendor>/<class>") CRI-O resolves GPU names against when it restores a
+// container whose GPUs were selected by name rather than by CDI.
+//
+// A device plugin that uses the environment variable strategy (for example
+// volcano-vgpu-device-plugin, or the NVIDIA device plugin in its legacy mode)
+// sets NVIDIA_VISIBLE_DEVICES to plain names such as "GPU-<uuid>" or "0", and
+// the runtime's prestart hook turns them into device nodes, cgroup rules and
+// driver mounts. That hook only runs when a container is created, not when it
+// is restored, so CRI-O looks the names up in these kinds and injects the CDI
+// devices itself. The first kind that knows a name wins.
+var DefaultRestoreGPUCDIKinds = []string{
+	"nvidia.com/gpu",
+}
+
 // This structure is necessary to fake the TOML tables when parsing,
 // while also not requiring a bunch of layered structs for no good
 // reason.
@@ -444,6 +459,14 @@ type RuntimeConfig struct {
 	// uses ".../claims/"), so the list is configurable to track future
 	// changes. When left empty CRI-O falls back to DefaultHAMiVGPUMountPrefixes.
 	HAMiVGPUMountPrefixes []string `toml:"hami_vgpu_mount_prefixes"`
+
+	// RestoreGPUCDIKinds lists the CDI device kinds ("<vendor>/<class>") that
+	// plain GPU names in NVIDIA_VISIBLE_DEVICES (a UUID or an index, as set by
+	// device plugins using the environment variable strategy) are resolved
+	// against when a container is restored, so the GPUs allocated to the
+	// restored container are injected through CDI. When left empty CRI-O
+	// falls back to DefaultRestoreGPUCDIKinds.
+	RestoreGPUCDIKinds []string `toml:"restore_gpu_cdi_kinds"`
 
 	// DeviceOwnershipFromSecurityContext changes the default behavior of setting container devices uid/gid
 	// from CRI's SecurityContext (RunAsUser/RunAsGroup) instead of taking host's uid/gid. Defaults to false.
@@ -1135,6 +1158,7 @@ func DefaultRuntimeConfig(cgroupManager cgmgr.CgroupManager) *RuntimeConfig {
 		HooksDir:                    []string{hooks.DefaultDir},
 		CDISpecDirs:                 cdi.DefaultSpecDirs,
 		HAMiVGPUMountPrefixes:       DefaultHAMiVGPUMountPrefixes,
+		RestoreGPUCDIKinds:          DefaultRestoreGPUCDIKinds,
 		NamespacesDir:               defaultNamespacesDir,
 		DropInfraCtr:                true,
 		IrqBalanceConfigRestoreFile: DefaultIrqBalanceConfigRestoreFile,

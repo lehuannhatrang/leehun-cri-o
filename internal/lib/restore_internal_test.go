@@ -344,14 +344,14 @@ func TestRestoreHAMiSharedCacheEnv(t *testing.T) {
 				"CUDA_DEVICE_SM_LIMIT_0=40",
 			},
 		},
+		Mounts: []rspec.Mount{{
+			Destination: "/usr/local/vgpu/containers/old-uid_kernel",
+			Source:      "/usr/local/vgpu/containers/new-uid_kernel",
+		}},
 	}}
 
 	restoreHAMiSharedCacheEnv(context.Background(), g,
-		"/usr/local/vgpu/containers/old-uid_kernel/old-cache.cache",
-		[]hamiVGPUMount{{
-			Destination: "/usr/local/vgpu/containers/old-uid_kernel",
-			Source:      "/usr/local/vgpu/containers/new-uid_kernel",
-		}})
+		"/usr/local/vgpu/containers/old-uid_kernel/old-cache.cache")
 
 	want := []string{
 		"CUDA_DEVICE_MEMORY_SHARED_CACHE=/usr/local/vgpu/containers/old-uid_kernel/old-cache.cache",
@@ -363,16 +363,45 @@ func TestRestoreHAMiSharedCacheEnv(t *testing.T) {
 	}
 }
 
+// volcano-vgpu-device-plugin keeps the shared region below a fixed mountpoint
+// (/tmp/vgpu) and names the file after the GPU it hands out, so restoring on
+// another GPU changes only the file name.
+func TestRestoreHAMiSharedCacheEnvVolcano(t *testing.T) {
+	g := &generate.Generator{Config: &rspec.Spec{
+		Process: &rspec.Process{
+			Env: []string{
+				"CUDA_DEVICE_MEMORY_LIMIT_0=4096m",
+				"CUDA_DEVICE_MEMORY_SHARED_CACHE=/tmp/vgpu/new-gpu-uuid.cache",
+			},
+		},
+		Mounts: []rspec.Mount{{
+			Destination: "/tmp/vgpu/",
+			Source:      "/usr/local/volcano-vgpu/vgpu/containers/new-pod_trainer",
+		}},
+	}}
+
+	restoreHAMiSharedCacheEnv(context.Background(), g, "/tmp/vgpu/old-gpu-uuid.cache")
+
+	want := []string{
+		"CUDA_DEVICE_MEMORY_LIMIT_0=4096m",
+		"CUDA_DEVICE_MEMORY_SHARED_CACHE=/tmp/vgpu/old-gpu-uuid.cache",
+	}
+	if !reflect.DeepEqual(g.Config.Process.Env, want) {
+		t.Fatalf("expected %v, got %v", want, g.Config.Process.Env)
+	}
+}
+
 func TestRestoreHAMiSharedCacheEnvOutsideMountpoint(t *testing.T) {
 	env := []string{"CUDA_DEVICE_MEMORY_SHARED_CACHE=/usr/local/vgpu/containers/new-uid_kernel/new-cache.cache"}
-	g := &generate.Generator{Config: &rspec.Spec{Process: &rspec.Process{Env: slices.Clone(env)}}}
-
-	restoreHAMiSharedCacheEnv(context.Background(), g,
-		"/somewhere/else/old-cache.cache",
-		[]hamiVGPUMount{{
+	g := &generate.Generator{Config: &rspec.Spec{
+		Process: &rspec.Process{Env: slices.Clone(env)},
+		Mounts: []rspec.Mount{{
 			Destination: "/usr/local/vgpu/containers/old-uid_kernel",
 			Source:      "/usr/local/vgpu/containers/new-uid_kernel",
-		}})
+		}},
+	}}
+
+	restoreHAMiSharedCacheEnv(context.Background(), g, "/somewhere/else/old-cache.cache")
 
 	if !reflect.DeepEqual(g.Config.Process.Env, env) {
 		t.Fatalf("expected env to stay %v, got %v", env, g.Config.Process.Env)
@@ -381,19 +410,18 @@ func TestRestoreHAMiSharedCacheEnvOutsideMountpoint(t *testing.T) {
 
 func TestRestoreHAMiSharedCacheEnvNothingToDo(t *testing.T) {
 	env := []string{"HOME=/home/jovyan"}
-	g := &generate.Generator{Config: &rspec.Spec{Process: &rspec.Process{Env: slices.Clone(env)}}}
-	mounts := []hamiVGPUMount{{
+	mounts := []rspec.Mount{{
 		Destination: "/usr/local/vgpu/containers/old-uid_kernel",
 		Source:      "/usr/local/vgpu/containers/new-uid_kernel",
 	}}
+	g := &generate.Generator{Config: &rspec.Spec{Process: &rspec.Process{Env: slices.Clone(env)}, Mounts: mounts}}
 
-	// No checkpointed value, no mounts, and a spec without the variable must
-	// all leave the environment alone.
-	restoreHAMiSharedCacheEnv(context.Background(), g, "", mounts)
-	restoreHAMiSharedCacheEnv(context.Background(), g, "/usr/local/vgpu/containers/old-uid_kernel/c.cache", nil)
-	restoreHAMiSharedCacheEnv(context.Background(), g, "/usr/local/vgpu/containers/old-uid_kernel/c.cache", mounts)
-	restoreHAMiSharedCacheEnv(context.Background(), &generate.Generator{Config: &rspec.Spec{}},
-		"/usr/local/vgpu/containers/old-uid_kernel/c.cache", mounts)
+	// No checkpointed value, and a spec without the variable or without a
+	// process must all leave the environment alone.
+	restoreHAMiSharedCacheEnv(context.Background(), g, "")
+	restoreHAMiSharedCacheEnv(context.Background(), g, "/usr/local/vgpu/containers/old-uid_kernel/c.cache")
+	restoreHAMiSharedCacheEnv(context.Background(), &generate.Generator{Config: &rspec.Spec{Mounts: mounts}},
+		"/usr/local/vgpu/containers/old-uid_kernel/c.cache")
 
 	if !reflect.DeepEqual(g.Config.Process.Env, env) {
 		t.Fatalf("expected env to stay %v, got %v", env, g.Config.Process.Env)
@@ -406,13 +434,31 @@ func TestRestoreHAMiSharedCacheEnvNothingToDo(t *testing.T) {
 // the restore-only action script and the ext-mount-map entries of the previous
 // run would otherwise be applied to the checkpoint.
 func TestBuildCheckpointCRIUConfig(t *testing.T) {
-	got := buildCheckpointCRIUConfig()
+	got := buildCheckpointCRIUConfig(false)
 
 	if want := "ghost-limit 104857600\n"; !strings.Contains(got, want) {
 		t.Fatalf("expected %q in %q", want, got)
 	}
 
 	for _, unwanted := range []string{"action-script", "ext-mount-map", "log-file", "tcp-close"} {
+		if strings.Contains(got, unwanted) {
+			t.Fatalf("did not expect %q in %q", unwanted, got)
+		}
+	}
+}
+
+// A restored container that still has hook-made bind mounts must be dumped
+// with automatic external mount detection again, or the dump fails on them.
+func TestBuildCheckpointCRIUConfigAutodetectedMounts(t *testing.T) {
+	got := buildCheckpointCRIUConfig(true)
+
+	for _, want := range []string{"ghost-limit 104857600\n", "external mnt[]\n", "ext-mount-map auto\n", "enable-external-masters\n"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in %q", want, got)
+		}
+	}
+
+	for _, unwanted := range []string{"action-script", "log-file", "tcp-close"} {
 		if strings.Contains(got, unwanted) {
 			t.Fatalf("did not expect %q in %q", unwanted, got)
 		}

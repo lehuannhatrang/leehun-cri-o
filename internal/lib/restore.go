@@ -60,6 +60,10 @@ const (
 	// hamiSharedCacheEnv is the variable libvgpu reads the path of its shared
 	// accounting region from.
 	hamiSharedCacheEnv = "CUDA_DEVICE_MEMORY_SHARED_CACHE"
+
+	// nvidiaVisibleDevicesEnv selects the GPUs of a container by name for the
+	// NVIDIA container runtime, either as CDI names or as plain UUIDs/indices.
+	nvidiaVisibleDevicesEnv = "NVIDIA_VISIBLE_DEVICES"
 )
 
 // ContainerRestore restores a checkpointed container.
@@ -125,8 +129,17 @@ func (c *ContainerServer) ContainerRestore(
 	hamiVGPUPrefixes := c.hamiVGPUMountPrefixes()
 
 	// Decided once, before the checkpoint is unpacked: reading spec.dump is
-	// only worth it for a container HAMi hands a vGPU directory to.
-	hamiRestore := isHAMiPod(sb) || specHasHAMiVGPUMount(&ctrSpec, hamiVGPUPrefixes)
+	// only worth it for a container HAMi hands a vGPU directory to, or one
+	// whose HAMi-core shared region (volcano-vgpu-device-plugin keeps it below
+	// a fixed mountpoint) or GPUs must be carried over.
+	hamiRestore := isHAMiPod(sb) || specHasHAMiVGPUMount(&ctrSpec, hamiVGPUPrefixes) ||
+		specEnvValue(&ctrSpec, hamiSharedCacheEnv) != ""
+	needDumpSpec := hamiRestore || specRequestsGPUs(&ctrSpec)
+
+	// checkpointedDevices are the CDI-managed device nodes the checkpointed
+	// container had in its spec. Those the restored container is not given
+	// again are removed from it after the restore.
+	var checkpointedDevices []string
 
 	if ctr.RestoreArchivePath() != "" || ctr.RestoreStorageImageID() != nil {
 		if ctr.RestoreStorageImageID() != nil {
@@ -173,10 +186,11 @@ func (c *ContainerServer) ContainerRestore(
 
 			// Pick up the HAMi vGPU mountpoints before we drop access to
 			// the checkpoint image.
-			if hamiRestore {
+			if needDumpSpec {
 				if dumpSpec := readCheckpointSpecFromImage(ctx, imageMountPoint); dumpSpec != nil {
 					hamiCheckpointDests = extractHAMiVGPUDestinations(dumpSpec, hamiVGPUPrefixes)
 					hamiCheckpointSharedCache = extractHAMiSharedCache(dumpSpec)
+					checkpointedDevices = cdiManagedDevicePaths(dumpSpec.Linux)
 				}
 			}
 		} else {
@@ -184,10 +198,11 @@ func (c *ContainerServer) ContainerRestore(
 				return "", err
 			}
 
-			if hamiRestore {
+			if needDumpSpec {
 				if dumpSpec := readCheckpointSpecFromArchive(ctx, ctr.RestoreArchivePath()); dumpSpec != nil {
 					hamiCheckpointDests = extractHAMiVGPUDestinations(dumpSpec, hamiVGPUPrefixes)
 					hamiCheckpointSharedCache = extractHAMiSharedCache(dumpSpec)
+					checkpointedDevices = cdiManagedDevicePaths(dumpSpec.Linux)
 				}
 			}
 		}
@@ -366,7 +381,7 @@ func (c *ContainerServer) ContainerRestore(
 
 	// nvidia-container-runtime intercepts "runc create" but not "runc restore",
 	// so GPU CDI state (devices, cgroup rules, hooks) must be injected here.
-	injectCDIDevicesForRestore(ctx, &ctrSpec)
+	injectCDIDevicesForRestore(ctx, &ctrSpec, c.restoreGPUCDIKinds())
 
 	// CDI hands the container the vGPU directory HAMi allocated for this pod,
 	// but CRIU brings the mount back at the path the checkpoint recorded. Move
@@ -374,11 +389,28 @@ func (c *ContainerServer) ContainerRestore(
 	// the runtime, CRIU and the restored processes all agree on one mountpoint.
 	hamiMounts := alignHAMiVGPUMounts(ctx, &ctrSpec, hamiCheckpointDests, hamiVGPUPrefixes)
 	rewriteHAMiVGPUEnv(&ctrSpec, hamiMounts)
-	restoreHAMiSharedCacheEnv(ctx, &ctrSpec, hamiCheckpointSharedCache, hamiMounts)
+	restoreHAMiSharedCacheEnv(ctx, &ctrSpec, hamiCheckpointSharedCache)
+
+	// GPUs handed over by a runtime hook are bind mounts CRIU replays from
+	// the checkpoint, outside config.json. Point them at the GPUs injected
+	// above, and at this node, before CRIU reads the mount image.
+	devices := gpuRestoreDevices{CheckpointedSpec: checkpointedDevices}
+
+	if _, err := os.Stat(ctr.CheckpointPath()); err == nil {
+		rewrite, err := rewriteCheckpointGPUMounts(ctx, ctr.CheckpointPath(),
+			newGPURestoreTarget(ctx, specDevicePaths(&ctrSpec), specDeviceMinors(&ctrSpec)), c.mountSourceRemapper)
+		if err != nil {
+			return "", fmt.Errorf("failed to adapt the checkpointed GPU mounts: %w", err)
+		}
+
+		devices.CheckpointedBound = rewrite.CheckpointedDevices
+		devices.Bound = rewrite.BoundDevices
+		devices.AutodetectedMounts = rewrite.Autodetected
+	}
 
 	// Generate device mapping metadata and CRIU config for the action script.
 	// This must happen before saving config.json so the annotation is included.
-	deviceMappingPath, criuConfigPath, err := writeDeviceRestoreMetadata(ctx, ctr, &ctrSpec, hamiMounts)
+	deviceMappingPath, criuConfigPath, err := writeDeviceRestoreMetadata(ctx, ctr, &ctrSpec, hamiMounts, devices)
 	if err != nil {
 		return "", fmt.Errorf("failed to write device restore metadata: %w", err)
 	}
@@ -406,7 +438,11 @@ func (c *ContainerServer) ContainerRestore(
 	)
 
 	// Clean up device mapping and CRIU config files regardless of success/failure.
-	cleanupDeviceRestoreMetadata(ctx, deviceMappingPath, criuConfigPath)
+	cleanupDeviceRestoreMetadata(ctx, deviceMappingPath, criuConfigPath, devices.AutodetectedMounts)
+
+	if err := os.Remove(filepath.Join(ctr.CheckpointPath(), deviceRemovalFile)); err != nil && !os.IsNotExist(err) {
+		log.Warnf(ctx, "Failed to clean up %s: %v", deviceRemovalFile, err)
+	}
 
 	if restoreErr != nil {
 		return "", fmt.Errorf("failed to restore container %s: %w", ctr.ID(), restoreErr)
@@ -517,42 +553,65 @@ func buildDeviceExtMountMapLines(mappings []deviceMapping) string {
 	return b.String()
 }
 
-// injectCDIDevicesForRestore merges CDI device names from NVIDIA_VISIBLE_DEVICES
-// (and CDI annotations) into the OCI spec via cdi.InjectDevices.
-func injectCDIDevicesForRestore(ctx context.Context, ctrSpec *generate.Generator) {
+// injectCDIDevicesForRestore merges the CDI devices named by
+// NVIDIA_VISIBLE_DEVICES (and CDI annotations) into the OCI spec via
+// cdi.InjectDevices.
+//
+// NVIDIA_VISIBLE_DEVICES may name CDI devices directly
+// ("k8s.device-plugin.nvidia.com/gpu=GPU-..."), as KAI scheduler and the NVIDIA
+// device plugin in CDI mode do, or carry plain names ("GPU-<uuid>", "0"), as
+// device plugins using the environment variable strategy do (for example
+// volcano-vgpu-device-plugin). Plain names are resolved against gpuKinds, the
+// first kind that knows a name winning; "all", "none", "void" and an empty
+// value select nothing here, since a CUDA base image sets "all" for containers
+// that hold no GPU at all.
+//
+// The CDI spec of a GPU sets NVIDIA_VISIBLE_DEVICES itself (to "void"); the
+// allocation's own value is put back afterwards so the variable keeps naming
+// the GPUs this container holds.
+func injectCDIDevicesForRestore(ctx context.Context, ctrSpec *generate.Generator, gpuKinds []string) {
 	if ctrSpec.Config.Process == nil {
 		return
 	}
 
-	// Collect CDI device names from NVIDIA_VISIBLE_DEVICES env.
-	// KAI scheduler and NVIDIA device plugin set this to CDI-format names
-	// like "k8s.device-plugin.nvidia.com/gpu=GPU-7ee58073-..."
-	var cdiNames []string
-	for _, env := range ctrSpec.Config.Process.Env {
-		if !strings.HasPrefix(env, "NVIDIA_VISIBLE_DEVICES=") {
-			continue
+	visible := specEnvValue(ctrSpec, nvidiaVisibleDevicesEnv)
+
+	var (
+		cdiNames []string
+		plain    []string
+	)
+
+	for _, dev := range gpuNamesOf(visible) {
+		// CDI qualified name: <vendor>/<class>=<name>
+		if idx := strings.LastIndex(dev, "="); idx != -1 && strings.Contains(dev[:idx], "/") {
+			cdiNames = append(cdiNames, dev)
+		} else {
+			plain = append(plain, dev)
 		}
-		val := strings.TrimPrefix(env, "NVIDIA_VISIBLE_DEVICES=")
-		if val == "" || val == "void" || val == "none" || val == "all" {
-			break
-		}
-		for _, dev := range strings.Split(val, ",") {
-			dev = strings.TrimSpace(dev)
-			// CDI qualified name: <vendor>/<class>=<name>
-			if idx := strings.LastIndex(dev, "="); idx != -1 && strings.Contains(dev[:idx], "/") {
-				cdiNames = append(cdiNames, dev)
-			}
-		}
-		break
 	}
 
 	// Also check CDI device annotations (older DRA drivers use these)
 	if annots := ctrSpec.Config.Annotations; annots != nil {
 		_, annotated, err := cdi.ParseAnnotations(annots)
 		if err == nil {
-			for _, name := range annotated {
-				cdiNames = append(cdiNames, name)
-			}
+			cdiNames = append(cdiNames, annotated...)
+		}
+	}
+
+	if len(cdiNames) == 0 && len(plain) == 0 {
+		return
+	}
+
+	if err := cdi.Refresh(); err != nil {
+		log.Warnf(ctx, "CDI registry refresh had errors: %v", err)
+	}
+
+	for _, name := range plain {
+		if qualified := resolvePlainGPUName(cdi.GetDefaultCache(), name, gpuKinds); qualified != "" {
+			cdiNames = append(cdiNames, qualified)
+		} else {
+			log.Warnf(ctx, "GPU %q from %s is not a device of any CDI kind in %v; it is not injected on restore",
+				name, nvidiaVisibleDevicesEnv, gpuKinds)
 		}
 	}
 
@@ -571,17 +630,194 @@ func injectCDIDevicesForRestore(ctx context.Context, ctrSpec *generate.Generator
 	}
 	cdiNames = unique
 
-	if err := cdi.Refresh(); err != nil {
-		log.Warnf(ctx, "CDI registry refresh had errors: %v", err)
-	}
-
 	unresolved, err := cdi.InjectDevices(ctrSpec.Config, cdiNames...)
 	if err != nil {
 		log.Warnf(ctx, "CDI device injection for restore failed: %v (unresolved: %v)", err, unresolved)
 		return
 	}
 
+	if len(plain) > 0 && specEnvValue(ctrSpec, nvidiaVisibleDevicesEnv) != visible {
+		setSpecEnv(ctrSpec, nvidiaVisibleDevicesEnv, visible)
+	}
+
 	log.Infof(ctx, "CDI devices injected for restore: %v", cdiNames)
+}
+
+// gpuNamesOf splits an NVIDIA_VISIBLE_DEVICES value into device names. Values
+// that do not select specific devices yield none.
+func gpuNamesOf(value string) []string {
+	switch strings.TrimSpace(value) {
+	case "", "void", "none", "all":
+		return nil
+	}
+
+	var names []string
+
+	for _, dev := range strings.Split(value, ",") {
+		if dev = strings.TrimSpace(dev); dev != "" {
+			names = append(names, dev)
+		}
+	}
+
+	return names
+}
+
+// cdiDeviceLookup is the part of the CDI cache resolvePlainGPUName needs.
+type cdiDeviceLookup interface {
+	GetDevice(name string) *cdi.Device
+}
+
+// resolvePlainGPUName returns the qualified CDI name of the first kind in kinds
+// that has a device called name, or an empty string.
+func resolvePlainGPUName(cache cdiDeviceLookup, name string, kinds []string) string {
+	for _, kind := range kinds {
+		qualified := kind + "=" + name
+		if cache.GetDevice(qualified) != nil {
+			return qualified
+		}
+	}
+
+	return ""
+}
+
+// specRequestsGPUs reports whether the restored spec is given GPUs, either as
+// CDI-managed device nodes already (DRA, CDI devices of the create request) or
+// by name in NVIDIA_VISIBLE_DEVICES.
+func specRequestsGPUs(ctrSpec *generate.Generator) bool {
+	if ctrSpec == nil || ctrSpec.Config == nil {
+		return false
+	}
+
+	if len(cdiManagedDevicePaths(ctrSpec.Config.Linux)) > 0 {
+		return true
+	}
+
+	return len(gpuNamesOf(specEnvValue(ctrSpec, nvidiaVisibleDevicesEnv))) > 0
+}
+
+// cdiManagedDevicePaths returns the CDI-managed device nodes of a spec.
+func cdiManagedDevicePaths(l *rspec.Linux) []string {
+	if l == nil {
+		return nil
+	}
+
+	var paths []string
+
+	for _, d := range l.Devices {
+		if IsCDIManagedDevicePath(d.Path) {
+			paths = append(paths, d.Path)
+		}
+	}
+
+	return paths
+}
+
+// specDevicePaths returns the device node paths of the spec.
+func specDevicePaths(ctrSpec *generate.Generator) []string {
+	if ctrSpec == nil || ctrSpec.Config == nil || ctrSpec.Config.Linux == nil {
+		return nil
+	}
+
+	paths := make([]string, 0, len(ctrSpec.Config.Linux.Devices))
+	for _, d := range ctrSpec.Config.Linux.Devices {
+		paths = append(paths, d.Path)
+	}
+
+	return paths
+}
+
+// specDeviceMinors maps the device node paths of the spec to their minor
+// numbers.
+func specDeviceMinors(ctrSpec *generate.Generator) map[string]int64 {
+	minors := make(map[string]int64)
+
+	if ctrSpec == nil || ctrSpec.Config == nil || ctrSpec.Config.Linux == nil {
+		return minors
+	}
+
+	for _, d := range ctrSpec.Config.Linux.Devices {
+		minors[d.Path] = d.Minor
+	}
+
+	return minors
+}
+
+// specEnvValue returns the value of the last definition of name in the spec's
+// process environment, which is the one a process sees.
+func specEnvValue(ctrSpec *generate.Generator, name string) string {
+	if ctrSpec == nil || ctrSpec.Config == nil || ctrSpec.Config.Process == nil {
+		return ""
+	}
+
+	value := ""
+
+	for _, env := range ctrSpec.Config.Process.Env {
+		if v, ok := strings.CutPrefix(env, name+"="); ok {
+			value = v
+		}
+	}
+
+	return value
+}
+
+// setSpecEnv sets name to value in the spec's process environment: the first
+// definition is replaced in place, later ones are removed, and the variable is
+// appended when the spec has none.
+func setSpecEnv(ctrSpec *generate.Generator, name, value string) {
+	env := make([]string, 0, len(ctrSpec.Config.Process.Env)+1)
+	set := false
+
+	for _, e := range ctrSpec.Config.Process.Env {
+		if !strings.HasPrefix(e, name+"=") {
+			env = append(env, e)
+
+			continue
+		}
+
+		if !set {
+			env = append(env, name+"="+value)
+			set = true
+		}
+	}
+
+	if !set {
+		env = append(env, name+"="+value)
+	}
+
+	ctrSpec.Config.Process.Env = env
+}
+
+// gpuRestoreDevices tells writeDeviceRestoreMetadata which GPU device nodes
+// the checkpoint brings along and which ones bind mounts provide.
+type gpuRestoreDevices struct {
+	// CheckpointedSpec are the CDI-managed device nodes of the checkpointed
+	// spec, which CRIU restores as nodes of the /dev tmpfs.
+	CheckpointedSpec []string
+	// CheckpointedBound are the device nodes the checkpoint provided through
+	// bind mounts a runtime hook added.
+	CheckpointedBound []string
+	// Bound are the device nodes bind mounts still provide in the restored
+	// container.
+	Bound []string
+	// AutodetectedMounts tells whether the checkpoint has external mounts
+	// CRIU detected itself (see gpuMountRewrite.Autodetected).
+	AutodetectedMounts bool
+}
+
+// staleDevices returns the checkpointed device nodes the restored container is
+// not given again, given the device nodes it is given.
+func (d gpuRestoreDevices) staleDevices(current []string) []string {
+	var stale []string
+
+	for _, p := range slices.Concat(d.CheckpointedSpec, d.CheckpointedBound) {
+		if slices.Contains(current, p) || slices.Contains(d.Bound, p) || slices.Contains(stale, p) {
+			continue
+		}
+
+		stale = append(stale, p)
+	}
+
+	return stale
 }
 
 // writeDeviceRestoreMetadata generates device-mapping.json inside the
@@ -597,7 +833,7 @@ func injectCDIDevicesForRestore(ctx context.Context, ctrSpec *generate.Generator
 // buildDeviceExtMountMapLines.
 //
 // Returns paths to the created files (empty strings if no devices to map).
-func writeDeviceRestoreMetadata(ctx context.Context, ctr *oci.Container, ctrSpec *generate.Generator, hamiMounts []hamiVGPUMount) (string, string, error) {
+func writeDeviceRestoreMetadata(ctx context.Context, ctr *oci.Container, ctrSpec *generate.Generator, hamiMounts []hamiVGPUMount, devices gpuRestoreDevices) (string, string, error) {
 	hamiExtMountLines := buildHAMiExtMountMapLines(hamiMounts)
 
 	// Build device mapping entries from the OCI spec.
@@ -621,6 +857,18 @@ func writeDeviceRestoreMetadata(ctx context.Context, ctr *oci.Container, ctrSpec
 
 	extMountLines := buildDeviceExtMountMapLines(mappings) + hamiExtMountLines
 
+	// A node a bind mount of the checkpoint provides is a mountpoint in the
+	// restored container: CRIU binds it, through the ext-mount-map line
+	// above, and the action script must not try to recreate it.
+	mappings = slices.DeleteFunc(mappings, func(m deviceMapping) bool {
+		return slices.Contains(devices.Bound, m.ContainerPath)
+	})
+
+	// Nodes of GPUs the container held at checkpoint time and is not given
+	// again. The device cgroup denies them anyway, but left in place they
+	// make the container look as if it still had that GPU.
+	stale := devices.staleDevices(specDevicePaths(ctrSpec))
+
 	// Verify the action script exists on disk. Without it nothing consumes
 	// device-mapping.json, but CRIU still needs to see the ext-mount-map
 	// entries, otherwise restore fails with "No mapping for ... mountpoint".
@@ -629,9 +877,16 @@ func writeDeviceRestoreMetadata(ctx context.Context, ctr *oci.Container, ctrSpec
 			criuDeviceRestorerScript, err)
 
 		mappings = nil
+		stale = nil
 	}
 
-	if len(mappings) == 0 && extMountLines == "" {
+	// The configuration written below replaces the node's runc.conf, so it
+	// has to allow the automatically detected external mounts itself.
+	if devices.AutodetectedMounts {
+		extMountLines += "ext-mount-map auto\n"
+	}
+
+	if len(mappings) == 0 && len(stale) == 0 && extMountLines == "" {
 		log.Debugf(ctx, "No devices to map for container %s, skipping device restore metadata", ctr.ID())
 		return "", "", nil
 	}
@@ -651,6 +906,20 @@ func writeDeviceRestoreMetadata(ctx context.Context, ctr *oci.Container, ctrSpec
 		}
 
 		log.Infof(ctx, "Wrote device mapping (%d devices) to %s", len(mappings), mappingPath)
+	}
+
+	if len(stale) > 0 {
+		removalJSON, err := json.MarshalIndent(stale, "", "  ")
+		if err != nil {
+			return "", "", fmt.Errorf("marshal stale devices: %w", err)
+		}
+
+		removalPath := filepath.Join(checkpointDir, deviceRemovalFile)
+		if err := os.WriteFile(removalPath, removalJSON, 0o600); err != nil {
+			return "", "", fmt.Errorf("write %s: %w", removalPath, err)
+		}
+
+		log.Infof(ctx, "Wrote %d stale device node(s) to remove to %s", len(stale), removalPath)
 	}
 
 	// Write a CRIU config file that enables the action script and sets
@@ -706,6 +975,16 @@ func (c *ContainerServer) hamiVGPUMountPrefixes() []string {
 	}
 
 	return libconfig.DefaultHAMiVGPUMountPrefixes
+}
+
+// restoreGPUCDIKinds returns the operator-configured CDI kinds plain GPU names
+// are resolved against on restore, falling back to the built-in defaults.
+func (c *ContainerServer) restoreGPUCDIKinds() []string {
+	if c.config != nil && len(c.config.RestoreGPUCDIKinds) > 0 {
+		return c.config.RestoreGPUCDIKinds
+	}
+
+	return libconfig.DefaultRestoreGPUCDIKinds
 }
 
 // isHAMiPod reports whether the sandbox carries the HAMi DRA label that
@@ -1005,38 +1284,38 @@ func extractHAMiSharedCache(s *rspec.Spec) string {
 // restoreHAMiSharedCacheEnv sets the HAMi shared-region variable of the
 // restored spec to the value the checkpointed processes carry.
 //
-// libvgpu keeps its per-container accounting in one shared file, and HAMi names
-// that file after a UUID that changes with every pod. rewriteHAMiVGPUEnv only
-// moves the directory part to the checkpointed mountpoint, which would leave
-// exec'ed processes opening a second, differently named file next to the one
-// the restored processes use: two regions with separate accounting. The memory
-// and SM limits are left alone, so a process exec'ed into the restored
+// libvgpu (HAMi-core) keeps its per-container accounting in one shared file
+// whose name changes with every allocation: HAMi DRA names it after a fresh
+// UUID, volcano-vgpu-device-plugin after the GPU it hands out. Exec'ed
+// processes would otherwise open a second, differently named file next to the
+// one the restored processes use: two regions with separate accounting. The
+// memory and SM limits are left alone, so a process exec'ed into the restored
 // container still carries the limits of the current allocation.
 //
-// The checkpointed value is only taken over when its directory is one of the
-// mountpoints the restored container actually has.
-func restoreHAMiSharedCacheEnv(ctx context.Context, ctrSpec *generate.Generator, checkpointed string, mounts []hamiVGPUMount) {
-	if checkpointed == "" || len(mounts) == 0 || ctrSpec == nil || ctrSpec.Config == nil || ctrSpec.Config.Process == nil {
+// The checkpointed value is only taken over when its directory is a mountpoint
+// of the restored container, which is where HAMi DRA (after
+// alignHAMiVGPUMounts) and the volcano device plugin both keep it.
+func restoreHAMiSharedCacheEnv(ctx context.Context, ctrSpec *generate.Generator, checkpointed string) {
+	if checkpointed == "" || ctrSpec == nil || ctrSpec.Config == nil || ctrSpec.Config.Process == nil {
 		return
 	}
 
-	if !slices.ContainsFunc(mounts, func(m hamiVGPUMount) bool {
+	current := specEnvValue(ctrSpec, hamiSharedCacheEnv)
+	if current == "" || current == checkpointed {
+		return
+	}
+
+	if !slices.ContainsFunc(ctrSpec.Config.Mounts, func(m rspec.Mount) bool {
 		return filepath.Clean(m.Destination) == filepath.Dir(checkpointed)
 	}) {
-		log.Warnf(ctx, "Checkpointed %s=%s is not below a restored HAMi vGPU mountpoint; leaving it unchanged",
+		log.Warnf(ctx, "Checkpointed %s=%s is not below a mountpoint of the restored container; leaving it unchanged",
 			hamiSharedCacheEnv, checkpointed)
 
 		return
 	}
 
-	for i, env := range ctrSpec.Config.Process.Env {
-		if strings.HasPrefix(env, hamiSharedCacheEnv+"=") {
-			ctrSpec.Config.Process.Env[i] = hamiSharedCacheEnv + "=" + checkpointed
-			log.Infof(ctx, "HAMi shared region of exec'ed processes set to the checkpointed %s", checkpointed)
-
-			return
-		}
-	}
+	setSpecEnv(ctrSpec, hamiSharedCacheEnv, checkpointed)
+	log.Infof(ctx, "HAMi shared region of exec'ed processes set to the checkpointed %s", checkpointed)
 }
 
 // buildCheckpointCRIUConfig returns the CRIU configuration that applies once
@@ -1051,8 +1330,19 @@ func restoreHAMiSharedCacheEnv(ctx context.Context, ctrSpec *generate.Generator,
 // external mounts of the new checkpoint. The raised ghost-file limit is worth
 // keeping, as a restored container is dumped with the same large device and
 // tmpfs files as the original one.
-func buildCheckpointCRIUConfig() string {
-	return "ghost-limit 104857600\n"
+//
+// A container whose checkpoint had external mounts CRIU detected itself (bind
+// mounts a runtime hook added outside config.json) still has them, and they
+// can only be dumped again the way they were dumped before: detected
+// automatically, with external masters allowed.
+func buildCheckpointCRIUConfig(autodetectedMounts bool) string {
+	config := "ghost-limit 104857600\n"
+
+	if autodetectedMounts {
+		config += "enable-external-masters\nexternal mnt[]\next-mount-map auto\n"
+	}
+
+	return config
 }
 
 // cleanupDeviceRestoreMetadata drops the restore-only device mapping and
@@ -1063,7 +1353,7 @@ func buildCheckpointCRIUConfig() string {
 // longer resolves makes the OCI runtime fall back to no configuration at all
 // instead of the node default, which costs every restored container the
 // options an operator set in /etc/criu.
-func cleanupDeviceRestoreMetadata(ctx context.Context, mappingPath, configPath string) {
+func cleanupDeviceRestoreMetadata(ctx context.Context, mappingPath, configPath string, autodetectedMounts bool) {
 	if mappingPath != "" {
 		if err := os.Remove(mappingPath); err != nil && !os.IsNotExist(err) {
 			log.Warnf(ctx, "Failed to clean up device mapping file %s: %v", mappingPath, err)
@@ -1073,7 +1363,7 @@ func cleanupDeviceRestoreMetadata(ctx context.Context, mappingPath, configPath s
 	}
 
 	if configPath != "" {
-		if err := os.WriteFile(configPath, []byte(buildCheckpointCRIUConfig()), 0o600); err != nil {
+		if err := os.WriteFile(configPath, []byte(buildCheckpointCRIUConfig(autodetectedMounts)), 0o600); err != nil {
 			log.Warnf(ctx, "Failed to rewrite CRIU config file %s for checkpointing: %v", configPath, err)
 		} else {
 			log.Debugf(ctx, "Rewrote CRIU config file %s for checkpointing", configPath)

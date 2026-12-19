@@ -310,6 +310,10 @@ func mergeRuntimeConfig(config *libconfig.Config, ctx *cli.Context) error {
 		config.HAMiVGPUMountPrefixes = StringSliceTrySplit(ctx, "hami-vgpu-mount-prefixes")
 	}
 
+	if ctx.IsSet("restore-gpu-cdi-kinds") {
+		config.RestoreGPUCDIKinds = StringSliceTrySplit(ctx, "restore-gpu-cdi-kinds")
+	}
+
 	if ctx.IsSet("device-ownership-from-security-context") {
 		config.DeviceOwnershipFromSecurityContext = ctx.Bool("device-ownership-from-security-context")
 	}
@@ -1305,6 +1309,12 @@ func getCrioFlags(defConf *libconfig.Config) []cli.Flag {
 			Usage:   "Host directory prefixes under which the HAMi vGPU driver creates per-allocation mounts that CRI-O remaps during checkpoint/restore.",
 			Value:   cli.NewStringSlice(defConf.HAMiVGPUMountPrefixes...),
 			EnvVars: []string{"CONTAINER_HAMI_VGPU_MOUNT_PREFIXES"},
+		},
+		&cli.StringSliceFlag{
+			Name:    "restore-gpu-cdi-kinds",
+			Usage:   "CDI device kinds (vendor/class) that plain GPU names in NVIDIA_VISIBLE_DEVICES are resolved against when a container is restored.",
+			Value:   cli.NewStringSlice(defConf.RestoreGPUCDIKinds...),
+			EnvVars: []string{"CONTAINER_RESTORE_GPU_CDI_KINDS"},
 		},
 		&cli.BoolFlag{
 			Name:  "device-ownership-from-security-context",

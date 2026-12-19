@@ -19,8 +19,9 @@ import (
 	types "k8s.io/cri-api/pkg/apis/runtime/v1"
 	kubetypes "k8s.io/kubelet/pkg/types"
 
-	"github.com/cri-o/cri-o/internal/log"
 	"github.com/cri-o/cri-o/internal/annotations"
+	"github.com/cri-o/cri-o/internal/lib"
+	"github.com/cri-o/cri-o/internal/log"
 )
 
 // RemoteStorageType represents the type of remote storage for checkpoint files
@@ -455,27 +456,10 @@ func buildContainerConfig(
 	return containerConfig
 }
 
-// cdiManagedDevicePrefixes lists the device node paths that CDI (re)injects
-// during restore: the NVIDIA device nodes plus the DRM card and render nodes
-// that the NVIDIA CDI spec pairs with every GPU. Their minor numbers identify
-// one specific GPU, so copying them from the checkpoint would pin the restored
-// container to the GPU of the previous run instead of the one allocated to it
-// now.
-var cdiManagedDevicePrefixes = []string{
-	"/dev/nvidia",
-	"/dev/dri/",
-}
-
 // isCDIManagedDevice reports whether a device node is provided by CDI during
 // restore and must therefore not be carried over from the checkpoint.
 func isCDIManagedDevice(path string) bool {
-	for _, prefix := range cdiManagedDevicePrefixes {
-		if strings.HasPrefix(path, prefix) {
-			return true
-		}
-	}
-
-	return false
+	return lib.IsCDIManagedDevicePath(path)
 }
 
 // buildRestoreDevices determines the device nodes of the restored container.

@@ -183,6 +183,15 @@ Host directory prefixes under which the HAMi vGPU driver creates one per-allocat
   ]
 ```
 
+**restore_gpu_cdi_kinds**=[]
+Device plugins that hand a GPU over by name set NVIDIA_VISIBLE_DEVICES to a plain GPU UUID or index and leave it to the runtime's prestart hook to add the device nodes, device cgroup rules and driver mounts. That hook does not run when a container is restored, so CRI-O looks each plain name up in the CDI kinds listed here, in order, and injects the first matching CDI device. GPU mounts the hook added outside the OCI spec are then adapted in the checkpoint to the GPUs allocated for the restored container. The default list is:
+
+```
+  restore_gpu_cdi_kinds = [
+	  "nvidia.com/gpu",
+  ]
+```
+
 **irqbalance_config_file**="/etc/sysconfig/irqbalance"
 Used to change irqbalance service config file which is used by CRI-O.
 For CentOS/SUSE, this file is located at /etc/sysconfig/irqbalance. For Ubuntu, this file is located at /etc/default/irqbalance.

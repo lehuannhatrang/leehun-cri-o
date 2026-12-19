@@ -343,6 +343,11 @@ func initCrioTemplateConfig(c *Config) ([]*templateConfigValue, error) {
 			isDefaultValue: slices.Equal(dc.HAMiVGPUMountPrefixes, c.HAMiVGPUMountPrefixes),
 		},
 		{
+			templateString: templateStringCrioRuntimeRestoreGPUCDIKinds,
+			group:          crioRuntimeConfig,
+			isDefaultValue: slices.Equal(dc.RestoreGPUCDIKinds, c.RestoreGPUCDIKinds),
+		},
+		{
 			templateString: templateStringCrioRuntimeDeviceOwnershipFromSecurityContext,
 			group:          crioRuntimeConfig,
 			isDefaultValue: simpleEqual(dc.DeviceOwnershipFromSecurityContext, c.DeviceOwnershipFromSecurityContext),
@@ -1059,6 +1064,16 @@ const templateStringCrioRuntimeHAMiVGPUMountPrefixes = `# List of host directory
 # location across versions, so adjust the list to match your deployment.
 {{ $.Comment }}hami_vgpu_mount_prefixes = [
 {{ range $prefix := .HAMiVGPUMountPrefixes }}{{ $.Comment }}{{ printf "\t%q,\n" $prefix}}{{ end }}{{ $.Comment }}]
+
+`
+
+const templateStringCrioRuntimeRestoreGPUCDIKinds = `# List of CDI device kinds ("<vendor>/<class>") that plain GPU names in
+# NVIDIA_VISIBLE_DEVICES (a UUID or an index, as set by device plugins that use
+# the environment variable strategy) are resolved against when a container is
+# restored. The runtime's prestart hook that normally turns these names into
+# devices does not run on restore, so CRI-O injects the matching CDI devices.
+{{ $.Comment }}restore_gpu_cdi_kinds = [
+{{ range $kind := .RestoreGPUCDIKinds }}{{ $.Comment }}{{ printf "\t%q,\n" $kind}}{{ end }}{{ $.Comment }}]
 
 `
 

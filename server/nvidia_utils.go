@@ -355,3 +355,21 @@ func fileExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
 }
+
+// remapMissingNVIDIAMountSource handles a checkpointed bind mount, added by a
+// runtime hook, whose host source does not exist on this node. An NVIDIA driver
+// file is bound from this node's build of it; any other NVIDIA path (a
+// directory of a daemon not running here, a file of a driver component not
+// installed) is left out of the restored container. Mounts unrelated to NVIDIA
+// are left alone.
+func remapMissingNVIDIAMountSource(ctx context.Context, source string) (string, bool) {
+	if !IsNVIDIAMount(source) {
+		return "", false
+	}
+
+	if mapped, ok := mapNVIDIAMountPath(ctx, source, getNVIDIADriversWithFallback(ctx)); ok && mapped != source && fileExists(mapped) {
+		return mapped, false
+	}
+
+	return "", true
+}

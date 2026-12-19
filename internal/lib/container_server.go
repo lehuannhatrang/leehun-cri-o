@@ -61,6 +61,10 @@ type ContainerServer struct {
 
 	// monitorCh is used to signal the monitor goroutine to exit.
 	monitorCh chan struct{}
+
+	// mountSourceRemapper handles checkpointed bind mounts whose host source
+	// is missing on this node during restore. See SetMountSourceRemapper.
+	mountSourceRemapper MountSourceRemapper
 }
 
 // Runtime returns the oci runtime for the ContainerServer.
